@@ -121,6 +121,22 @@
   }
   input[type="date"]:focus { border-color: var(--accent); }
   .hint { margin: 0; font-size: 12px; color: var(--sub); }
+  .chips { display: flex; gap: 6px; flex-wrap: wrap; }
+  .chip { min-width: 38px; height: 34px; padding: 0 8px; border-radius: 9px; font-size: 13px; background: var(--card); box-shadow: 0 0 0 1px var(--line); color: var(--sub); }
+  .chip.on { background: var(--accent); color: #fff; box-shadow: none; }
+  .chip.sun { color: var(--sun); } .chip.sat { color: var(--sat); }
+  .chip.on.sun, .chip.on.sat { color: #fff; }
+  select {
+    font: inherit; font-size: 16px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 12px;
+    background: var(--card); color: var(--text); outline: none; min-width: 0; flex: 1 1 180px;
+  }
+  .repeat { display: flex; flex-direction: column; gap: 8px; }
+  .period.rep .edate { display: none; }
+  .rrule { display: block; font-size: 12px; color: var(--accent); margin-top: 3px; }
+  .confirm { flex-basis: 100%; display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; padding-top: 4px; }
+  .confirm button { font-size: 13px; padding: 7px 12px; border-radius: 9px; box-shadow: 0 0 0 1px var(--line); }
+  .confirm .danger { color: var(--danger); }
+  li.ev { flex-wrap: wrap; }
   .range { display: block; font-size: 12px; color: var(--accent); margin-top: 3px; font-variant-numeric: tabular-nums; }
   .add { background: var(--accent); color: #fff; font-weight: 600; padding: 0 18px; border-radius: 12px; min-height: 44px; }
 
@@ -199,10 +215,11 @@
       </div>
       <div class="row times">
         <span class="lbl">終了</span>
-        <input type="date" id="edate" aria-label="終了日">
+        <input type="date" id="edate" class="edate" aria-label="終了日">
         <input type="time" id="end" aria-label="終了時刻">
       </div>
-      <p class="hint">時刻が空欄なら終日。日付をまたぐときは終了日を選んでください。</p>
+      <p class="hint" id="periodHint">時刻が空欄なら終日。日付をまたぐときは終了日を選んでください。</p>
+      <div id="repeatBox"></div>
     </div>
     <div class="row" id="extra" hidden>
       <input type="text" id="place" placeholder="場所（任意）" autocomplete="off" maxlength="200">
@@ -244,6 +261,8 @@
   let selected = today;
   let viewY = new Date().getFullYear(), viewM = new Date().getMonth();
   let kind = "todo";
+  let formRepeat = { freq: "none", days: [], nths: [], until: "" };
+  let confirmDel = null; // 繰り返し予定の削除確認 {id, date}
   let editing = null; // 編集中の予定 {id, text, time, end, place, memo}
   let items = {}; // id -> {date, kind, text, done, time, end, createdAt}
 
@@ -289,7 +308,96 @@
   function byDate(date) { return Object.entries(items).filter(([, v]) => v.date === date); }
   // 予定の最終日（古いデータは endDate が無いので開始日と同じ）
   const lastDay = v => (v.endDate && v.endDate > v.date) ? v.endDate : v.date;
-  const eventsOn = s => Object.entries(items).filter(([, v]) => v.kind === "event" && v.date <= s && s <= lastDay(v));
+  // 繰り返しのルール
+  // repeat: {freq: "daily"|"weekly"|"monthly"|"monthlyNth"|"yearly", days: [曜日0-6], nths: [第n週1-5], until: "YYYY-MM-DD"|""}
+  // skip: この日だけ削除した日付の配列
+  function occursOn(v, s) {
+    const r = v.repeat;
+    if (!r || !r.freq || r.freq === "none") return v.date <= s && s <= lastDay(v);
+    if (s < v.date || (r.until && s > r.until) || (v.skip || []).includes(s)) return false;
+    const d = parse(s), d0 = parse(v.date);
+    switch (r.freq) {
+      case "daily": return true;
+      case "weekly": return (r.days && r.days.length ? r.days : [d0.getDay()]).includes(d.getDay());
+      case "monthly": return d.getDate() === d0.getDate();
+      case "monthlyNth": return (r.days || []).includes(d.getDay()) && (r.nths || []).includes(Math.ceil(d.getDate() / 7));
+      case "yearly": return d.getDate() === d0.getDate() && d.getMonth() === d0.getMonth();
+    }
+    return false;
+  }
+  const isRecurring = v => !!(v.repeat && v.repeat.freq && v.repeat.freq !== "none");
+  function ruleText(r, start) {
+    const d0 = parse(start);
+    const days = arr => arr.slice().sort((a, b) => a - b).map(i => WD[i]).join("・");
+    let t = "";
+    if (r.freq === "daily") t = "毎日";
+    else if (r.freq === "weekly") t = "毎週 " + days(r.days && r.days.length ? r.days : [d0.getDay()]);
+    else if (r.freq === "monthly") t = `毎月${d0.getDate()}日`;
+    else if (r.freq === "monthlyNth") t = "毎月 " + r.nths.slice().sort().map(n => "第" + n).join("・") + " " + days(r.days);
+    else if (r.freq === "yearly") t = `毎年${d0.getMonth() + 1}月${d0.getDate()}日`;
+    return "繰り返し：" + t + (r.until ? `（${md(r.until)}まで）` : "");
+  }
+  const eventsOn = s => Object.entries(items).filter(([, v]) => v.kind === "event" && occursOn(v, s));
+
+  // 繰り返しの入力欄（追加フォームと編集で共用）。st を直接書き換える
+  function repeatEditor(st, getStart, onChange) {
+    const box = document.createElement("div"); box.className = "repeat";
+    const draw = () => {
+      box.innerHTML = "";
+      const row = document.createElement("div"); row.className = "row times";
+      const l = document.createElement("span"); l.className = "lbl"; l.textContent = "繰返";
+      const sel = document.createElement("select"); sel.setAttribute("aria-label", "繰り返し");
+      const d0 = parse(getStart() || selected);
+      const nthOf = Math.ceil(d0.getDate() / 7);
+      [["none", "繰り返さない"], ["daily", "毎日"], ["weekly", "毎週（曜日を選ぶ）"], ["monthly", `毎月${d0.getDate()}日`],
+       ["monthlyNth", "毎月 第◯ ◯曜日"], ["yearly", `毎年${d0.getMonth() + 1}月${d0.getDate()}日`]].forEach(([v, t]) => {
+        const o = document.createElement("option"); o.value = v; o.textContent = t; sel.appendChild(o);
+      });
+      sel.value = st.freq;
+      sel.onchange = () => {
+        st.freq = sel.value;
+        if ((st.freq === "weekly" || st.freq === "monthlyNth") && !st.days.length) st.days = [d0.getDay()];
+        if (st.freq === "monthlyNth" && !st.nths.length) st.nths = [nthOf];
+        draw(); onChange();
+      };
+      row.append(l, sel); box.appendChild(row);
+      const chips = (labels, arr, cls) => {
+        const c = document.createElement("div"); c.className = "chips";
+        labels.forEach(([val, text, extra]) => {
+          const b = document.createElement("button"); b.type = "button";
+          b.className = "chip" + (extra ? " " + extra : "") + (arr.includes(val) ? " on" : "");
+          b.textContent = text; b.setAttribute("aria-pressed", arr.includes(val));
+          b.onclick = () => {
+            const i = arr.indexOf(val);
+            if (i >= 0) { if (arr.length > 1) arr.splice(i, 1); } else arr.push(val);
+            draw(); onChange();
+          };
+          c.appendChild(b);
+        });
+        box.appendChild(c);
+      };
+      if (st.freq === "monthlyNth") chips([1, 2, 3, 4, 5].map(n => [n, "第" + n]), st.nths);
+      if (st.freq === "weekly" || st.freq === "monthlyNth")
+        chips(WD.map((w, i) => [i, w, i === 0 ? "sun" : i === 6 ? "sat" : ""]), st.days);
+      if (st.freq !== "none") {
+        const u = document.createElement("div"); u.className = "row times";
+        const ul = document.createElement("span"); ul.className = "lbl"; ul.textContent = "期限";
+        const ui = document.createElement("input"); ui.type = "date"; ui.value = st.until; ui.setAttribute("aria-label", "繰り返しの終了日");
+        ui.onchange = () => { st.until = ui.value; };
+        const uh = document.createElement("span"); uh.textContent = "まで（空欄ならずっと）";
+        u.append(ul, ui, uh); box.appendChild(u);
+      }
+    };
+    draw();
+    return box;
+  }
+  // 保存用に整える（繰り返さないなら repeat を外す）
+  function cleanRepeat(st, date) {
+    if (!st || st.freq === "none") return { repeat: null, recurring: false };
+    const r = { freq: st.freq, days: st.days.slice(), nths: st.nths.slice(), until: st.until && st.until >= date ? st.until : "" };
+    if (r.freq === "weekly" && !r.days.length) r.days = [parse(date).getDay()];
+    return { repeat: r, recurring: true };
+  }
   const md = s => { const d = parse(s); return `${d.getMonth() + 1}/${d.getDate()}(${WD[d.getDay()]})`; };
   const dayDiff = (a, b) => Math.round((parse(b) - parse(a)) / 86400000);
 
@@ -305,8 +413,9 @@
     });
     // 日付ごとの印を先に集計
     const ev = new Set(), td = new Set();
+    const recurring = Object.values(items).filter(v => v.kind === "event" && isRecurring(v));
     for (const v of Object.values(items)) {
-      if (v.kind === "event") {
+      if (v.kind === "event" && !isRecurring(v)) {
         // 期間のある予定は、最終日までの各日に印を付ける（念のため最大1年分）
         for (let s = v.date, n = 0; s <= lastDay(v) && n < 366; s = addDays(s, 1), n++) ev.add(s);
       }
@@ -328,7 +437,7 @@
       b.setAttribute("aria-label", label(s));
       const num = document.createElement("span"); num.className = "num"; num.textContent = d.getDate();
       const marks = document.createElement("span"); marks.className = "marks";
-      if (ev.has(s)) { const m = document.createElement("i"); m.className = "mark ev"; marks.appendChild(m); }
+      if (ev.has(s) || recurring.some(v => occursOn(v, s))) { const m = document.createElement("i"); m.className = "mark ev"; marks.appendChild(m); }
       if (td.has(s)) { const m = document.createElement("i"); m.className = "mark td"; marks.appendChild(m); }
       b.append(num, marks);
       b.onclick = () => { selected = s; if (d.getMonth() !== viewM) { viewY = d.getFullYear(); viewM = d.getMonth(); } render(); };
@@ -379,10 +488,14 @@
       const r = document.createElement("div"); r.className = "row times";
       const l = document.createElement("span"); l.className = "lbl"; l.textContent = lab;
       const dd = field("input", dKey, { type: "date" }); dd.setAttribute("aria-label", lab + "日");
+      if (dKey === "endDate") dd.classList.add("edate");
       const tt = field("input", tKey, { type: "time" }); tt.setAttribute("aria-label", lab + "時刻");
       r.append(l, dd, tt); return r;
     };
     times.append(mkRow("開始", "date", "time"), mkRow("終了", "endDate", "end"));
+    const setRep = () => times.classList.toggle("rep", editing.repeat.freq !== "none");
+    times.appendChild(repeatEditor(editing.repeat, () => editing.date, setRep));
+    setRep();
     const place = field("input", "place", { type: "text", maxLength: 200, placeholder: "場所（任意）" });
     place.setAttribute("aria-label", "場所");
     const memo = field("textarea", "memo", { maxLength: 2000, rows: 3, placeholder: "メモ（任意）" });
@@ -395,8 +508,9 @@
       const d = editing; if (!d.text.trim() || !items[id]) { editing = null; render(); return; }
       editing = null;
       const date = d.date || items[id].date;
-      const endDate = d.endDate && d.endDate > date ? d.endDate : date;
-      patch(id, { text: d.text.trim(), date, endDate, time: d.time, end: d.end, place: d.place.trim(), memo: d.memo.trim() });
+      const rp = cleanRepeat(d.repeat, date);
+      const endDate = !rp.recurring && d.endDate && d.endDate > date ? d.endDate : date;
+      patch(id, Object.assign({ text: d.text.trim(), date, endDate, time: d.time, end: d.end, place: d.place.trim(), memo: d.memo.trim() }, rp));
     };
     actions.append(cancel, save);
     li.append(title, times, place, memo, actions);
@@ -419,7 +533,7 @@
       if (editing && editing.id === id) { evUl.appendChild(editRow(id)); continue; }
       const li = document.createElement("li"); li.className = "ev";
       const tm = document.createElement("span"); tm.className = "time";
-      const multi = lastDay(e) > e.date;
+      const multi = !isRecurring(e) && lastDay(e) > e.date;
       if (!multi) tm.textContent = e.time ? (e.end ? `${e.time}–${e.end}` : e.time) : "終日";
       else if (selected === e.date) tm.textContent = e.time ? `${e.time}〜` : "終日";
       else if (selected === lastDay(e)) tm.textContent = e.end ? `〜${e.end}` : "終日";
@@ -431,11 +545,29 @@
         rg.textContent = `${md(e.date)}${e.time ? " " + e.time : ""} 〜 ${md(lastDay(e))}${e.end ? " " + e.end : ""}（${nth}/${total}日目）`;
         text.appendChild(rg);
       }
+      if (isRecurring(e)) { const rr = document.createElement("span"); rr.className = "rrule"; rr.textContent = ruleText(e.repeat, e.date); text.appendChild(rr); }
       if (e.place) { const pl = document.createElement("span"); pl.className = "place"; pl.textContent = e.place; text.appendChild(pl); }
       if (e.memo) { const me = document.createElement("span"); me.className = "memo"; me.textContent = e.memo; text.appendChild(me); }
       const ed = document.createElement("button"); ed.className = "mini"; ed.textContent = "編集";
-      ed.onclick = () => { editing = { id, text: e.text, date: e.date, endDate: lastDay(e), time: e.time || "", end: e.end || "", place: e.place || "", memo: e.memo || "" }; render(); };
-      li.append(tm, text, ed, delBtn(id));
+      ed.onclick = () => {
+        const r = e.repeat || {};
+        editing = { id, text: e.text, date: e.date, endDate: lastDay(e), time: e.time || "", end: e.end || "", place: e.place || "", memo: e.memo || "",
+          repeat: { freq: r.freq || "none", days: (r.days || []).slice(), nths: (r.nths || []).slice(), until: r.until || "" } };
+        confirmDel = null; render();
+      };
+      const del = delBtn(id);
+      if (isRecurring(e)) del.onclick = () => { confirmDel = { id, date: selected }; render(); };
+      li.append(tm, text, ed, del);
+      if (confirmDel && confirmDel.id === id && confirmDel.date === selected) {
+        const c = document.createElement("div"); c.className = "confirm";
+        const back = document.createElement("button"); back.textContent = "やめる";
+        back.onclick = () => { confirmDel = null; render(); };
+        const one = document.createElement("button"); one.className = "danger"; one.textContent = "この日だけ削除";
+        one.onclick = () => { confirmDel = null; patch(id, { skip: (e.skip || []).concat(selected) }); };
+        const all = document.createElement("button"); all.className = "danger"; all.textContent = "すべて削除";
+        all.onclick = () => { confirmDel = null; remove(id); };
+        c.append(back, one, all); li.appendChild(c);
+      }
       evUl.appendChild(li);
     }
     evUl.hidden = !events.length; $("eventsEmpty").hidden = !!events.length;
@@ -460,10 +592,22 @@
   function syncForm() {
     if ($("sdate").dataset.for !== selected) {
       $("sdate").value = selected; $("sdate").dataset.for = selected; $("edate").value = selected;
+      drawFormRepeat();
     }
   }
 
   function render() { renderCalendar(); renderDay(); syncForm(); }
+
+  function drawFormRepeat() {
+    const box = $("repeatBox"); box.innerHTML = "";
+    const onChange = () => {
+      const on = formRepeat.freq !== "none";
+      $("times").classList.toggle("rep", on);
+      $("periodHint").textContent = on ? "時刻が空欄なら終日。開始日から繰り返します。" : "時刻が空欄なら終日。日付をまたぐときは終了日を選んでください。";
+    };
+    box.appendChild(repeatEditor(formRepeat, () => $("sdate").value, onChange));
+    onChange();
+  }
 
   // ---------- 操作 ----------
   $("prev").onclick = () => { viewM--; if (viewM < 0) { viewM = 11; viewY--; } render(); };
@@ -488,18 +632,21 @@
     const end = kind === "event" ? $("end").value : "";
     const date = kind === "event" && $("sdate").value ? $("sdate").value : selected;
     const ed = kind === "event" ? $("edate").value : "";
-    const endDate = ed && ed > date ? ed : date;
+    const rp = kind === "event" ? cleanRepeat(formRepeat, date) : { recurring: false };
+    const endDate = !rp.recurring && ed && ed > date ? ed : date;
     const place = kind === "event" ? $("place").value.trim() : "";
     const memo = kind === "event" ? $("memo").value.trim() : "";
     const data = { date, kind, text, done: false, time: start, end, place, memo, createdAt: Date.now() };
-    if (kind === "event") data.endDate = endDate;
+    if (kind === "event") { data.endDate = endDate; if (rp.recurring) Object.assign(data, rp); }
     put(newId(), data);
     $("input").value = ""; $("start").value = ""; $("end").value = ""; $("place").value = ""; $("memo").value = "";
     $("sdate").dataset.for = ""; syncForm();
+    formRepeat = { freq: "none", days: [], nths: [], until: "" }; drawFormRepeat();
   });
 
   $("sdate").addEventListener("change", () => {
     if (!$("edate").value || $("edate").value < $("sdate").value) $("edate").value = $("sdate").value;
+    drawFormRepeat(); // 「毎月◯日」などの表示を開始日に合わせる
   });
 
   $("clear").onclick = () => {
@@ -535,6 +682,7 @@
       setStatus(err && err.code === "revoked" ? "" : "データを読み込めませんでした。ページを開き直してください。");
     });
   }
+  drawFormRepeat();
   boot();
 })();
 </script>
